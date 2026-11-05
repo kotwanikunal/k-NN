@@ -24,6 +24,7 @@ import org.opensearch.knn.index.engine.KNNEngine;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.index.IndexSettings;
 import org.opensearch.knn.NestedKnnDocBuilder;
+import org.opensearch.knn.NestedVectorGroups;
 import org.opensearch.knn.index.KNNSettings;
 
 import java.io.IOException;
@@ -1807,6 +1808,72 @@ public class DocValueFieldsIT extends KNNCompressionRestTestCase {
         deleteKNNIndex(indexName);
     }
 
+    @SneakyThrows
+    public void testDocValueFields_whenNestedExactSearch_thenNestedVectorIsRetrieved() {
+        String indexName = TEST_INDEX + "_nested_exact";
+        String nestedField = "paragraphs";
+        String vectorField = "embedding";
+        String nestedVectorPath = nestedField + "." + vectorField;
+
+        createNestedVectorIndex(
+            indexName,
+            nestedField,
+            vectorField,
+            NestedVectorGroups.DIMENSION,
+            Settings.builder().put(KNNSettings.INDEX_KNN_ADVANCED_APPROXIMATE_THRESHOLD, NestedVectorGroups.NO_GRAPH_THRESHOLD).build()
+        );
+        for (int group = 0; group < NestedVectorGroups.count(); group++) {
+            addKnnDoc(
+                indexName,
+                "p" + group,
+                NestedVectorGroups.document(
+                    nestedField,
+                    vectorField,
+                    group,
+                    (g, o) -> NestedVectorGroups.box(NestedVectorGroups.floatChild(g, o))
+                )
+            );
+        }
+        refreshIndex(indexName);
+
+        int k = NestedVectorGroups.count() + 5;
+        // One search per mechanism, because both answer in the inner hit's "fields" object.
+        for (String retrieval : List.of("docvalue_fields", "fields")) {
+            String query = buildNestedExactSearchQuery(nestedField, nestedVectorPath, k, retrieval);
+            Response response = searchKNNIndex(indexName, query, k);
+            List<Map<String, Object>> hits = parseSearchHits(EntityUtils.toString(response.getEntity()));
+
+            List<Integer> scoringGroups = NestedVectorGroups.scoringGroups();
+            assertEquals(retrieval + ": one hit per group with a vector", scoringGroups.size(), hits.size());
+            for (int rank = 0; rank < hits.size(); rank++) {
+                Map<String, Object> hit = hits.get(rank);
+                int group = scoringGroups.get(rank);
+                assertEquals(retrieval + ": the parents and their order", "p" + group, hit.get("_id"));
+                float[] winner = NestedVectorGroups.floatChild(group, NestedVectorGroups.bestOffset(group));
+                float expectedScore = SpaceType.L2.getKnnVectorSimilarityFunction().compare(NestedVectorGroups.floatQuery(), winner);
+                assertEquals(
+                    retrieval + ": score of p" + group,
+                    expectedScore,
+                    ((Number) hit.get("_score")).doubleValue(),
+                    1.0e-5 * Math.max(1.0, expectedScore)
+                );
+
+                Map<String, Object> innerHits = getInnerHits(hit, nestedField);
+                assertNotNull(retrieval + ": p" + group + " has no inner hits", innerHits);
+                List<Map<String, Object>> innerHitsList = getInnerHitsList(innerHits);
+                assertFalse(retrieval + ": p" + group + " has no inner hit", innerHitsList.isEmpty());
+                List<Double> retrieved = readRetrievedVector(innerHitsList.get(0), nestedVectorPath);
+                assertNotNull(retrieval + ": p" + group + " returned no vector", retrieved);
+                assertEquals(retrieval + ": p" + group + " dimension", winner.length, retrieved.size());
+                for (int i = 0; i < winner.length; i++) {
+                    assertEquals(retrieval + ": p" + group + " value " + i, winner[i], retrieved.get(i), 1.0e-5);
+                }
+            }
+        }
+
+        deleteKNNIndex(indexName);
+    }
+
     // Helper methods
 
     /**
@@ -2341,6 +2408,16 @@ public class DocValueFieldsIT extends KNNCompressionRestTestCase {
     }
 
     private void createNestedVectorIndex(String indexName, String nestedField, String vectorFieldName, int dimension) throws Exception {
+        createNestedVectorIndex(indexName, nestedField, vectorFieldName, dimension, null);
+    }
+
+    private void createNestedVectorIndex(
+        String indexName,
+        String nestedField,
+        String vectorFieldName,
+        int dimension,
+        Settings extraSettings
+    ) throws Exception {
         String mapping = XContentFactory.jsonBuilder()
             .startObject()
             .startObject("properties")
@@ -2362,7 +2439,60 @@ public class DocValueFieldsIT extends KNNCompressionRestTestCase {
             .endObject()
             .toString();
 
-        createKnnIndex(indexName, mapping);
+        if (extraSettings == null) {
+            createKnnIndex(indexName, mapping);
+            return;
+        }
+        createKnnIndex(indexName, Settings.builder().put(getKNNDefaultIndexSettings()).put(extraSettings).build(), mapping);
+    }
+
+    private String buildNestedExactSearchQuery(String nestedField, String nestedVectorPath, int k, String retrieval) throws IOException {
+        XContentBuilder builder = XContentFactory.jsonBuilder()
+            .startObject()
+            .field("size", k)
+            .startObject("query")
+            .startObject("nested")
+            .field("path", nestedField)
+            .startObject("query")
+            .startObject("knn")
+            .startObject(nestedVectorPath)
+            .field("vector", NestedVectorGroups.box(NestedVectorGroups.floatQuery()))
+            .field("k", k)
+            .endObject()
+            .endObject()
+            .endObject()
+            .startObject("inner_hits")
+            .field("size", 1);
+        if ("fields".equals(retrieval)) {
+            builder.startArray("fields").value(nestedVectorPath).endArray();
+        } else {
+            builder.startArray("docvalue_fields")
+                .startObject()
+                .field("field", nestedVectorPath)
+                .field("format", "array")
+                .endObject()
+                .endArray();
+        }
+        return builder.field("_source", false).endObject().endObject().endObject().endObject().toString();
+    }
+
+    // docvalue_fields wraps the vector in a one element list, and fields may hand it back flat.
+    @SuppressWarnings("unchecked")
+    private List<Double> readRetrievedVector(Map<String, Object> innerHit, String fieldName) {
+        Map<String, Object> fields = (Map<String, Object>) innerHit.get("fields");
+        if (fields == null) {
+            return null;
+        }
+        List<Object> raw = (List<Object>) fields.get(fieldName);
+        if (raw == null || raw.isEmpty()) {
+            return null;
+        }
+        List<Object> values = raw.get(0) instanceof List ? (List<Object>) raw.get(0) : raw;
+        List<Double> vector = new ArrayList<>(values.size());
+        for (Object value : values) {
+            vector.add(((Number) value).doubleValue());
+        }
+        return vector;
     }
 
     @SuppressWarnings("unchecked")

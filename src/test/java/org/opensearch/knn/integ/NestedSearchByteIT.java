@@ -16,7 +16,9 @@ import org.opensearch.knn.KNNJsonIndexMappingsBuilder;
 import org.opensearch.knn.KNNJsonQueryBuilder;
 import org.opensearch.knn.KNNRestTestCase;
 import org.opensearch.knn.NestedKnnDocBuilder;
+import org.opensearch.knn.NestedVectorGroups;
 import org.opensearch.knn.index.KNNSettings;
+import org.opensearch.knn.index.SpaceType;
 import org.opensearch.knn.index.VectorDataType;
 import org.opensearch.knn.index.engine.KNNEngine;
 
@@ -160,6 +162,58 @@ public class NestedSearchByteIT extends KNNRestTestCase {
         deleteKNNIndex(indexName);
     }
 
+    @SneakyThrows
+    public void testNestedSearchByte_whenExactSearch_thenScoresMatchReference() {
+        for (SpaceType space : List.of(SpaceType.L2, SpaceType.INNER_PRODUCT)) {
+            final String indexName = "nested-exact-byte-" + space.getValue();
+            final String nestedFieldName = "nested";
+            createKnnByteIndexWithNestedField(
+                indexName,
+                nestedFieldName,
+                FIELD_NAME,
+                NestedVectorGroups.DIMENSION,
+                KNNEngine.FAISS,
+                space,
+                Settings.builder()
+                    .put(getKNNDefaultIndexSettings())
+                    .put(KNNSettings.INDEX_KNN_ADVANCED_APPROXIMATE_THRESHOLD, NestedVectorGroups.NO_GRAPH_THRESHOLD)
+                    .build()
+            );
+            for (int group = 0; group < NestedVectorGroups.count(); group++) {
+                addKnnDoc(
+                    indexName,
+                    "p" + group,
+                    NestedVectorGroups.document(
+                        nestedFieldName,
+                        FIELD_NAME,
+                        group,
+                        (g, o) -> NestedVectorGroups.box(NestedVectorGroups.byteChild(g, o))
+                    )
+                );
+            }
+            refreshIndex(indexName);
+
+            final int size = NestedVectorGroups.count() + 5;
+            final String query = KNNJsonQueryBuilder.builder()
+                .nestedFieldName(nestedFieldName)
+                .fieldName(FIELD_NAME)
+                .vector(NestedVectorGroups.box(NestedVectorGroups.byteQuery()))
+                .k(size)
+                .build()
+                .getQueryString();
+            final String entity = EntityUtils.toString(searchKNNIndex(indexName, query, size).getEntity());
+            NestedVectorGroups.assertBestChildPerParent(
+                "byte " + space.getValue(),
+                parseIds(entity),
+                parseScores(entity),
+                group -> space.getKnnVectorSimilarityFunction()
+                    .compare(NestedVectorGroups.byteQuery(), NestedVectorGroups.byteChild(group, NestedVectorGroups.bestOffset(group)))
+            );
+
+            deleteKNNIndex(indexName);
+        }
+    }
+
     private void createKnnByteIndexWithNestedField(
         final String indexName,
         final String nestedFieldName,
@@ -167,9 +221,22 @@ public class NestedSearchByteIT extends KNNRestTestCase {
         final int dimension,
         final KNNEngine knnEngine
     ) throws Exception {
+        createKnnByteIndexWithNestedField(indexName, nestedFieldName, fieldName, dimension, knnEngine, null, null);
+    }
+
+    private void createKnnByteIndexWithNestedField(
+        final String indexName,
+        final String nestedFieldName,
+        final String fieldName,
+        final int dimension,
+        final KNNEngine knnEngine,
+        final SpaceType spaceType,
+        final Settings settings
+    ) throws Exception {
         KNNJsonIndexMappingsBuilder.Method method = KNNJsonIndexMappingsBuilder.Method.builder()
             .methodName(METHOD_HNSW)
             .engine(knnEngine.getName())
+            .spaceType(spaceType == null ? null : spaceType.getValue())
             .build();
 
         String knnIndexMapping = KNNJsonIndexMappingsBuilder.builder()
@@ -181,6 +248,10 @@ public class NestedSearchByteIT extends KNNRestTestCase {
             .build()
             .getIndexMapping();
 
-        createKnnIndex(indexName, knnIndexMapping);
+        if (settings == null) {
+            createKnnIndex(indexName, knnIndexMapping);
+        } else {
+            createKnnIndex(indexName, settings, knnIndexMapping);
+        }
     }
 }

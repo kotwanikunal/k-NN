@@ -5,13 +5,11 @@
 
 package org.opensearch.knn.index.query.scorers;
 
-import org.apache.lucene.search.ConjunctionUtils;
+import org.apache.lucene.search.DocAndFloatFeatureBuffer;
 import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.search.VectorScorer;
 import org.apache.lucene.util.BitSet;
 import org.opensearch.common.Nullable;
-
-import java.util.Arrays;
 
 import java.io.IOException;
 
@@ -22,6 +20,10 @@ import java.io.IOException;
  * <p>This is adapted from Lucene's {@code DiversifyingChildrenVectorScorer} inner class in
  * {@code DiversifyingChildrenFloatKnnVectorQuery}, re-implemented as a standalone {@link VectorScorer}
  * so it can be used in OpenSearch's exact search path.
+ *
+ * <p>It scores the children through the child scorer's {@link VectorScorer.Bulk} view, so a scorer that prefetches
+ * in {@code bulkScore} prefetches a group's vectors before reading them. Of that view it requires that a non-empty
+ * batch ascends in doc id above the last doc consumed, and that an empty batch means no child is left below the bound.
  *
  * <h2>Document Layout</h2>
  * <p>Lucene block-joins store parent and child documents in contiguous doc-id ranges:
@@ -36,18 +38,16 @@ import java.io.IOException;
  * <ol>
  *   <li>Finds the next child document (respecting the optional filter).</li>
  *   <li>Determines the parent for that child via {@code parentBitSet.nextSetBit()}.</li>
- *   <li>Iterates over all children belonging to that parent, scoring each one.</li>
+ *   <li>Scores the children belonging to that parent in batches from the bulk view, each refill bounded by the parent.</li>
  *   <li>Returns the doc id of the best-scoring child; {@link #score()} returns its score.</li>
  * </ol>
  *
  * <h2>Filtered vs Unfiltered</h2>
  * <ul>
- *   <li><b>Unfiltered</b> ({@code acceptedChildrenIterator == null}): every vector document is
- *       considered. The underlying vector iterator drives iteration directly.</li>
- *   <li><b>Filtered</b>: the {@code filterIdsIterator} is intersected with the vector
- *       iterator via {@link #maybeIntersectWithFilter}, producing a single iterator
- *       that yields only doc ids present in both. This keeps the two iterators in lockstep
- *       so the vector scorer is always positioned correctly when {@link #score()} is called.</li>
+ *   <li><b>Unfiltered</b> ({@code filterIdsIterator == null}): every vector document is
+ *       considered. The bulk view iterates the underlying vector iterator directly.</li>
+ *   <li><b>Filtered</b>: the bulk view intersects the {@code filterIdsIterator} with the vector
+ *       iterator, so it scores only doc ids present in both.</li>
  * </ul>
  *
  * <h2>Example</h2>
@@ -66,10 +66,13 @@ import java.io.IOException;
  * @see org.apache.lucene.search.join.DiversifyingChildrenFloatKnnVectorQuery
  */
 class NestedBestChildVectorScorer implements VectorScorer {
-    private final VectorScorer childrenVectorScorer;
-    private final DocIdSetIterator childIterator;
+    private final DocAndFloatFeatureBuffer buffer = new DocAndFloatFeatureBuffer();
+    private final VectorScorer.Bulk bulkScorer;
     private final BitSet parentBitSet;
     private final DocIdSetIterator iterator;
+    private final long cost;
+
+    private int currentBatchIdx = 0;
     private int bestChild = -1;
     private float currentScore = Float.NEGATIVE_INFINITY;
 
@@ -80,6 +83,7 @@ class NestedBestChildVectorScorer implements VectorScorer {
      * <p>When {@code filterIdsIterator} is {@code null} (unfiltered), the scorer's own
      * vector iterator is used to drive child iteration, matching the behavior of Lucene's
      * {@code DiversifyingChildrenVectorScorer} but without requiring a separate filter iterator.
+     * The bulk view built here owns both iterators from then on.
      *
      * @param filterIdsIterator iterator over the accepted child doc ids (i.e. children that
      *                                 pass the filter). Pass {@code null} for the unfiltered case
@@ -88,12 +92,18 @@ class NestedBestChildVectorScorer implements VectorScorer {
      *                                 Used to determine parent boundaries for grouping children.
      * @param childrenVectorScorer             the underlying scorer that computes similarity scores for
      *                                 individual child documents against the query vector.
+     * @throws IOException if the child scorer cannot build its bulk view
      */
-    NestedBestChildVectorScorer(@Nullable DocIdSetIterator filterIdsIterator, BitSet parentBitSet, VectorScorer childrenVectorScorer) {
-        this.childrenVectorScorer = childrenVectorScorer;
+    NestedBestChildVectorScorer(
+        @Nullable final DocIdSetIterator filterIdsIterator,
+        final BitSet parentBitSet,
+        final VectorScorer childrenVectorScorer
+    ) throws IOException {
         this.parentBitSet = parentBitSet;
-        DocIdSetIterator vectorIterator = childrenVectorScorer.iterator();
-        this.childIterator = maybeIntersectWithFilter(vectorIterator, filterIdsIterator);
+        // Taken before the bulk view is built, which keeps its conjunction private. A conjunction costs the least of its inputs.
+        final long vectorCost = childrenVectorScorer.iterator().cost();
+        this.cost = filterIdsIterator == null ? vectorCost : Math.min(filterIdsIterator.cost(), vectorCost);
+        this.bulkScorer = childrenVectorScorer.bulk(filterIdsIterator);
         this.iterator = createIterator();
     }
 
@@ -116,17 +126,40 @@ class NestedBestChildVectorScorer implements VectorScorer {
     }
 
     /**
-     * Returns the vector iterator directly if no filter is provided, otherwise intersects
-     * it with the filter so that only doc ids present in both are yielded.
+     * Returns the position in {@link #buffer} of the next scored child below {@code upTo}, exclusive, and moves past
+     * it, refilling the batch when it is spent. Returns -1 when there is no such child.
      */
-    private static DocIdSetIterator maybeIntersectWithFilter(
-        DocIdSetIterator vectorIterator,
-        @Nullable DocIdSetIterator filterIdsIterator
-    ) {
-        if (filterIdsIterator == null) {
-            return vectorIterator;
+    private int nextChildBelow(final int upTo) throws IOException {
+        if (currentBatchIdx >= buffer.size) {
+            fillBuffer(upTo);
+            if (buffer.size == 0) {
+                return -1;
+            }
         }
-        return ConjunctionUtils.intersectIterators(Arrays.asList(filterIdsIterator, vectorIterator));
+        if (buffer.docs[currentBatchIdx] >= upTo) {
+            // It belongs to a later group, so it stays in the buffer for the next call.
+            return -1;
+        }
+        return currentBatchIdx++;
+    }
+
+    /**
+     * Fills {@link #buffer} with the next batch of scored children below {@code upTo}, exclusive. An empty batch
+     * means no child is left below {@code upTo}, which must be positive.
+     */
+    private void fillBuffer(final int upTo) throws IOException {
+        try {
+            // The filter is already inside the bulk view's iterator, so there is no accept-docs set to apply.
+            bulkScorer.nextDocsAndScores(upTo, null, buffer);
+        } catch (IOException | RuntimeException failure) {
+            // A failed batch can leave the buffer half written, with ordinals in place of doc ids in Lucene's sparse
+            // view, so the scorer ends here and drops the batch.
+            buffer.size = 0;
+            bestChild = DocIdSetIterator.NO_MORE_DOCS;
+            currentScore = Float.NEGATIVE_INFINITY;
+            throw failure;
+        }
+        currentBatchIdx = 0;
     }
 
     /**
@@ -143,26 +176,27 @@ class NestedBestChildVectorScorer implements VectorScorer {
 
             @Override
             public int nextDoc() throws IOException {
-                int nextChild = childIterator.docID();
-                if (nextChild == -1) {
-                    nextChild = childIterator.nextDoc();
-                }
-                if (nextChild == NO_MORE_DOCS) {
-                    bestChild = NO_MORE_DOCS;
+                if (bestChild == NO_MORE_DOCS) {
                     return NO_MORE_DOCS;
                 }
-
+                // Unbounded, so one batch can cover several groups and the child scorer prefetches them together.
+                int i = nextChildBelow(NO_MORE_DOCS);
+                if (i == -1) {
+                    return bestChild = NO_MORE_DOCS;
+                }
+                final int firstChild = buffer.docs[i];
+                final int currentParent = parentBitSet.nextSetBit(firstChild);
+                // A group whose children all score negative infinity or NaN still yields a child of its own.
+                bestChild = firstChild;
                 currentScore = Float.NEGATIVE_INFINITY;
-                int currentParent = parentBitSet.nextSetBit(nextChild);
-
                 do {
-                    float score = childrenVectorScorer.score();
-                    if (score > currentScore) {
-                        bestChild = nextChild;
-                        currentScore = score;
+                    if (buffer.features[i] > currentScore) {
+                        bestChild = buffer.docs[i];
+                        currentScore = buffer.features[i];
                     }
-                } while ((nextChild = childIterator.nextDoc()) != NO_MORE_DOCS && nextChild < currentParent);
-
+                    // A doc with a parent bit is its own group. Nested mappings put vectors on children only, so this is
+                    // defensive, and it keeps doc 0 from asking for a bound of 0.
+                } while (currentParent != firstChild && (i = nextChildBelow(currentParent)) != -1);
                 return bestChild;
             }
 
@@ -180,7 +214,7 @@ class NestedBestChildVectorScorer implements VectorScorer {
 
             @Override
             public long cost() {
-                return childIterator.cost();
+                return cost;
             }
         };
     }

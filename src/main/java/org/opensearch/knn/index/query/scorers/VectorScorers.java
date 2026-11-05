@@ -207,7 +207,7 @@ public final class VectorScorers {
         @Nullable final VectorScorer scorer,
         @Nullable final DocIdSetIterator acceptedChildrenIterator,
         @Nullable final BitSet parentBitSet
-    ) {
+    ) throws IOException {
         // Lucene returns a null scorer when the segment has no vectors for the field; callers treat null as an empty segment.
         if (parentBitSet == null || scorer == null) {
             return scorer;

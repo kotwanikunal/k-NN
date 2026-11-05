@@ -19,8 +19,11 @@ import org.opensearch.core.xcontent.XContentBuilder;
 import org.opensearch.knn.CompressionTestConfig;
 import org.opensearch.knn.DerivedSourceTestCase;
 import org.opensearch.knn.DerivedSourceUtils;
+import org.opensearch.knn.NestedVectorGroups;
 import org.opensearch.knn.Pair;
 import org.opensearch.knn.common.KNNConstants;
+import org.opensearch.knn.index.KNNSettings;
+import org.opensearch.knn.index.SpaceType;
 import org.opensearch.knn.index.VectorDataType;
 import org.opensearch.knn.common.annotation.ExpectRemoteBuildValidation;
 
@@ -55,6 +58,9 @@ public class DerivedSourceIT extends DerivedSourceTestCase {
 
     private final String snapshot = "snapshot-test";
     private final String repository = "repo";
+
+    private static final String NESTED_EXACT_FIELD = "test_nested";
+    private static final String NESTED_EXACT_VECTOR_FIELD = "test_vector";
 
     @Before
     @SneakyThrows
@@ -716,6 +722,231 @@ public class DerivedSourceIT extends DerivedSourceTestCase {
         assertNestedVectors(getKnnDoc(indexName, "1"), 1.0f, 2.0f);
 
         deleteKNNIndex(indexName);
+    }
+
+    /**
+     * A nested exact search over a sparse nested vector field returns the same source with derived source on as
+     * with it off, every indexed child vector comes back in the hit's source and in its inner hits, and source
+     * includes and excludes reach the nested vector like any other nested field. The field is left uncompressed so
+     * the exact path scores the vectors as they were indexed, and the approximate threshold above the document
+     * count leaves the segment without a graph, which is what sends the query down the exact path.
+     */
+    @SneakyThrows
+    public void testDerivedSource_whenNestedExactSearch_thenSourceVectorsMatchIndexed() {
+        final List<DerivedSourceUtils.IndexConfigContext> contexts = nestedExactSearchContexts();
+        final List<Integer> groups = NestedVectorGroups.scoringGroups();
+        for (final DerivedSourceUtils.IndexConfigContext context : contexts) {
+            createKnnIndex(context.getIndexName(), context.getSettings(), context.getMapping());
+            validateDerivedSetting(context.getIndexName(), context.derivedEnabled);
+            for (int rank = 0; rank < groups.size(); rank++) {
+                addKnnDoc(
+                    context.getIndexName(),
+                    String.valueOf(rank + 1),
+                    NestedVectorGroups.document(
+                        NESTED_EXACT_FIELD,
+                        NESTED_EXACT_VECTOR_FIELD,
+                        groups.get(rank),
+                        (g, o) -> NestedVectorGroups.box(NestedVectorGroups.floatChild(g, o))
+                    )
+                );
+            }
+            refreshIndex(context.getIndexName());
+        }
+
+        // Every document's source is the same on both indices, which is the framework's own derived source check.
+        assertDocsMatch(groups.size(), contexts.get(1).getIndexName(), contexts.get(0).getIndexName());
+
+        final String vectorPath = NESTED_EXACT_FIELD + "." + NESTED_EXACT_VECTOR_FIELD;
+        for (final DerivedSourceUtils.IndexConfigContext context : contexts) {
+            final String arm = "derived source " + context.derivedEnabled;
+            final String indexName = context.getIndexName();
+            final int k = groups.size() + 5;
+            final List<Map<String, Object>> hits = nestedExactSearchHits(indexName, k, null, null);
+
+            assertEquals(arm + ": one hit per group", groups.size(), hits.size());
+            for (int rank = 0; rank < hits.size(); rank++) {
+                final Map<String, Object> hit = hits.get(rank);
+                final String parent = String.valueOf(rank + 1);
+                final int group = groups.get(rank);
+                assertEquals(arm + ": the parents and their order", parent, hit.get("_id"));
+                final float[] winner = NestedVectorGroups.floatChild(group, NestedVectorGroups.bestOffset(group));
+                final float expectedScore = SpaceType.L2.getKnnVectorSimilarityFunction().compare(NestedVectorGroups.floatQuery(), winner);
+                assertEquals(
+                    arm + ": score of " + parent,
+                    expectedScore,
+                    ((Number) hit.get("_score")).doubleValue(),
+                    1.0e-5 * Math.max(1.0, expectedScore)
+                );
+
+                // The hit's own source carries one entry per child, in the order they were indexed, and the vector
+                // only on the children that had one.
+                final List<Map<String, Object>> nested = nestedObjects(hit, "_source");
+                assertEquals(arm + ": child count of " + parent, NestedVectorGroups.childCount(group), nested.size());
+                for (int offset = 0; offset < NestedVectorGroups.childCount(group); offset++) {
+                    final Map<String, Object> entry = nested.get(offset);
+                    if (NestedVectorGroups.hasVector(group, offset) == false) {
+                        assertFalse(
+                            arm + ": " + parent + " child " + offset + " has a vector it never indexed",
+                            entry.containsKey(NESTED_EXACT_VECTOR_FIELD)
+                        );
+                        continue;
+                    }
+                    assertVectorEquals(
+                        arm + ": " + parent + " child " + offset,
+                        NestedVectorGroups.floatChild(group, offset),
+                        entry.get(NESTED_EXACT_VECTOR_FIELD)
+                    );
+                }
+
+                // The inner hit the query returns is the child that won the group, with its own vector.
+                final List<Map<String, Object>> innerHits = innerHitsOf(hit);
+                assertFalse(arm + ": " + parent + " has no inner hit", innerHits.isEmpty());
+                assertVectorEquals(arm + ": inner hit of " + parent, winner, sourceOf(innerHits.get(0)).get(NESTED_EXACT_VECTOR_FIELD));
+            }
+
+            // Source includes and excludes reach the nested vector like any other nested field.
+            final List<Map<String, Object>> included = nestedExactSearchHits(indexName, k, new String[] { vectorPath }, null);
+            for (final Map<String, Object> entry : nestedObjects(included.get(0), "_source")) {
+                assertFalse(arm + ": an include of the vector kept the tag", entry.containsKey(NestedVectorGroups.TAG_FIELD));
+            }
+            assertTrue(
+                arm + ": an include of the vector dropped it",
+                nestedObjects(included.get(0), "_source").stream().anyMatch(entry -> entry.containsKey(NESTED_EXACT_VECTOR_FIELD))
+            );
+
+            final List<Map<String, Object>> excluded = nestedExactSearchHits(indexName, k, null, new String[] { vectorPath });
+            for (final Map<String, Object> entry : nestedObjects(excluded.get(0), "_source")) {
+                assertFalse(arm + ": an exclude of the vector kept it", entry.containsKey(NESTED_EXACT_VECTOR_FIELD));
+            }
+            assertTrue(
+                arm + ": an exclude of the vector dropped the tag too",
+                nestedObjects(excluded.get(0), "_source").stream().anyMatch(entry -> entry.containsKey(NestedVectorGroups.TAG_FIELD))
+            );
+
+            deleteKNNIndex(indexName);
+        }
+    }
+
+    /**
+     * The mapping and the settings for the two indices the method above compares, built from the framework's own
+     * nested context so the nested vector field is described the way every other derived source test describes it.
+     */
+    private List<DerivedSourceUtils.IndexConfigContext> nestedExactSearchContexts() {
+        final List<DerivedSourceUtils.IndexConfigContext> contexts = new ArrayList<>();
+        for (final boolean derivedEnabled : List.of(true, false)) {
+            final DerivedSourceUtils.IndexConfigContext context = DerivedSourceUtils.IndexConfigContext.builder()
+                .indexName(getIndexName("derived-source", "nested-exact-" + (derivedEnabled ? "on" : "off"), false))
+                .derivedEnabled(derivedEnabled)
+                .docCount(NestedVectorGroups.scoringGroups().size())
+                .random(new Random(31L))
+                .settings(
+                    Settings.builder()
+                        .put("number_of_shards", 1)
+                        .put("number_of_replicas", 0)
+                        .put("index.knn", true)
+                        .put(KNNSettings.KNN_DERIVED_SOURCE_ENABLED, derivedEnabled)
+                        .put(KNNSettings.INDEX_KNN_ADVANCED_APPROXIMATE_THRESHOLD, NestedVectorGroups.NO_GRAPH_THRESHOLD)
+                        .build()
+                )
+                .fields(
+                    List.of(
+                        DerivedSourceUtils.NestedFieldContext.builder()
+                            .fieldPath(NESTED_EXACT_FIELD)
+                            .children(
+                                List.of(
+                                    DerivedSourceUtils.KNNVectorFieldTypeContext.builder()
+                                        .dimension(NestedVectorGroups.DIMENSION)
+                                        .fieldPath(NESTED_EXACT_FIELD + "." + NESTED_EXACT_VECTOR_FIELD)
+                                        .build(),
+                                    DerivedSourceUtils.TextFieldType.builder()
+                                        .fieldPath(NESTED_EXACT_FIELD + "." + NestedVectorGroups.TAG_FIELD)
+                                        .build()
+                                )
+                            )
+                            .build()
+                    )
+                )
+                .build();
+            context.init();
+            contexts.add(context);
+        }
+        return contexts;
+    }
+
+    /** A nested k-NN search over the group vectors, with the winning child as the one inner hit. */
+    @SneakyThrows
+    @SuppressWarnings("unchecked")
+    private List<Map<String, Object>> nestedExactSearchHits(String indexName, int k, String[] includes, String[] excludes) {
+        XContentBuilder builder = XContentFactory.jsonBuilder().startObject().field("size", k);
+        if (includes != null || excludes != null) {
+            builder.startObject("_source");
+            if (includes != null) {
+                builder.array("includes", includes);
+            }
+            if (excludes != null) {
+                builder.array("excludes", excludes);
+            }
+            builder.endObject();
+        }
+        String body = builder.startObject("query")
+            .startObject("nested")
+            .field("path", NESTED_EXACT_FIELD)
+            .startObject("query")
+            .startObject("knn")
+            .startObject(NESTED_EXACT_FIELD + "." + NESTED_EXACT_VECTOR_FIELD)
+            .field("vector", NestedVectorGroups.box(NestedVectorGroups.floatQuery()))
+            .field("k", k)
+            .endObject()
+            .endObject()
+            .endObject()
+            .startObject("inner_hits")
+            .field("size", 1)
+            .endObject()
+            .endObject()
+            .endObject()
+            .endObject()
+            .toString();
+
+        Request request = new Request("POST", "/" + indexName + "/_search");
+        request.setJsonEntity(body);
+        Response response = client().performRequest(request);
+        assertEquals(RestStatus.OK, RestStatus.fromCode(response.getStatusLine().getStatusCode()));
+        Map<String, Object> responseMap = entityAsMap(response);
+        Map<String, Object> hits = (Map<String, Object>) responseMap.get("hits");
+        return (List<Map<String, Object>>) hits.get("hits");
+    }
+
+    @SuppressWarnings("unchecked")
+    private Map<String, Object> sourceOf(Map<String, Object> hit) {
+        return (Map<String, Object>) hit.get("_source");
+    }
+
+    @SuppressWarnings("unchecked")
+    private List<Map<String, Object>> nestedObjects(Map<String, Object> hit, String sourceKey) {
+        Map<String, Object> source = (Map<String, Object>) hit.get(sourceKey);
+        assertNotNull("the hit carries no source", source);
+        List<Map<String, Object>> nested = (List<Map<String, Object>>) source.get(NESTED_EXACT_FIELD);
+        assertNotNull("the source carries no nested objects", nested);
+        return nested;
+    }
+
+    @SuppressWarnings("unchecked")
+    private List<Map<String, Object>> innerHitsOf(Map<String, Object> hit) {
+        Map<String, Object> innerHits = (Map<String, Object>) hit.get("inner_hits");
+        assertNotNull("the hit carries no inner hits", innerHits);
+        Map<String, Object> forField = (Map<String, Object>) innerHits.get(NESTED_EXACT_FIELD);
+        assertNotNull("the hit carries no inner hits for " + NESTED_EXACT_FIELD, forField);
+        Map<String, Object> wrapper = (Map<String, Object>) forField.get("hits");
+        return (List<Map<String, Object>>) wrapper.get("hits");
+    }
+
+    private void assertVectorEquals(String what, float[] expected, Object actual) {
+        assertNotNull(what + ": no vector", actual);
+        List<?> values = (List<?>) actual;
+        assertEquals(what + ": dimension", expected.length, values.size());
+        for (int i = 0; i < expected.length; i++) {
+            assertEquals(what + ": value " + i, expected[i], ((Number) values.get(i)).floatValue(), 1.0e-5f);
+        }
     }
 
     @SuppressWarnings("unchecked")
