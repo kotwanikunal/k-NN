@@ -14,6 +14,7 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.core.LogEvent;
 import org.apache.logging.log4j.core.Logger;
 import org.apache.logging.log4j.core.appender.AbstractAppender;
+import org.apache.lucene.codecs.KnnVectorsReader;
 import org.apache.lucene.codecs.hnsw.FlatVectorsReader;
 import org.apache.lucene.index.FieldInfo;
 import org.apache.lucene.index.FieldInfos;
@@ -43,6 +44,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -172,6 +174,35 @@ public class Faiss1040ScalarQuantizedKnnVectorsReaderTests extends KNNTestCase {
     public void testClose_whenNoSearcher_thenClosesFlatReaderOnly() {
         final FlatVectorsReader fvr = mock(FlatVectorsReader.class);
         createReader(new FieldInfos(new FieldInfo[0]), Collections.emptySet(), fvr).close();
+        verify(fvr).close();
+    }
+
+    @SneakyThrows
+    public void testGetMergeInstance_thenReadsAndFinishesThroughFlatMergeInstance() {
+        final FlatVectorsReader fvr = mock(FlatVectorsReader.class);
+        final FlatVectorsReader mergeFvr = mock(FlatVectorsReader.class);
+        final FloatVectorValues mockValues = mock(FloatVectorValues.class);
+        when(fvr.getMergeInstance()).thenReturn(mergeFvr);
+        when(mergeFvr.getFloatVectorValues("f")).thenReturn(mockValues);
+        final KnnVectorsReader mergeInstance = createReader(new FieldInfos(new FieldInfo[0]), Collections.emptySet(), fvr)
+            .getMergeInstance();
+        assertSame(mockValues, mergeInstance.getFloatVectorValues("f"));
+        mergeInstance.checkIntegrity();
+        verify(mergeFvr).checkIntegrity();
+        mergeInstance.finishMerge();
+        verify(mergeFvr).finishMerge();
+    }
+
+    @SneakyThrows
+    public void testGetMergeInstance_whenClosed_thenOriginalStillClosesFlatReader() {
+        final FlatVectorsReader fvr = mock(FlatVectorsReader.class);
+        final FlatVectorsReader mergeFvr = mock(FlatVectorsReader.class);
+        when(fvr.getMergeInstance()).thenReturn(mergeFvr);
+        final Faiss1040ScalarQuantizedKnnVectorsReader reader = createReader(new FieldInfos(new FieldInfo[0]), Collections.emptySet(), fvr);
+        reader.getMergeInstance().close();
+        verify(fvr, never()).close();
+        verify(mergeFvr, never()).close();
+        reader.close();
         verify(fvr).close();
     }
 

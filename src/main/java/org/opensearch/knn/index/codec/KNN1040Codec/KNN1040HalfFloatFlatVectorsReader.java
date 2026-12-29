@@ -22,9 +22,11 @@ import org.apache.lucene.index.VectorSimilarityFunction;
 import org.apache.lucene.search.AcceptDocs;
 import org.apache.lucene.search.KnnCollector;
 import org.apache.lucene.internal.hppc.IntObjectHashMap;
+import org.apache.lucene.store.AlreadyClosedException;
 import org.apache.lucene.store.ChecksumIndexInput;
 import org.apache.lucene.store.DataAccessHint;
 import org.apache.lucene.store.DataInput;
+import org.apache.lucene.store.Directory;
 import org.apache.lucene.store.FileDataHint;
 import org.apache.lucene.store.FileTypeHint;
 import org.apache.lucene.store.IOContext.FileOpenHint;
@@ -38,9 +40,13 @@ import org.apache.lucene.util.packed.DirectMonotonicReader;
 import org.opensearch.knn.memoryoptsearch.MemorySegmentAddressExtractorUtil;
 import org.opensearch.knn.memoryoptsearch.faiss.MMapFloatVectorValues;
 
+import java.io.FileNotFoundException;
 import java.io.IOException;
+import java.nio.file.NoSuchFileException;
+import java.util.LinkedHashSet;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 
 import static org.opensearch.knn.index.codec.KNN1040Codec.KNN1040HalfFloatFlatVectorsFormat.BULK_SCORE_BATCH_SIZE;
 import static org.opensearch.knn.index.codec.KNN1040Codec.KNN1040HalfFloatFlatVectorsFormat.META_CODEC_NAME;
@@ -65,11 +71,18 @@ public class KNN1040HalfFloatFlatVectorsReader extends FlatVectorsReader {
 
     private static final String VECTOR_VALUES_SLICE = "KNN1040HalfFloatFlatVectorsValuesSlice";
 
-    private final IntObjectHashMap<FieldEntry> fields = new IntObjectHashMap<>();
+    private final IntObjectHashMap<FieldEntry> fields;
     private final IndexInput vectorData;
     private final FieldInfos fieldInfos;
     private final FlatVectorsScorer scorer;
-    private final IOContext dataContext;
+    private final Directory directory;
+    private final String vectorDataFileName;
+    // The reader this one was created from, or this reader itself.
+    private final KNN1040HalfFloatFlatVectorsReader original;
+    // Opened lazily for merges and closed with this reader. Guarded by this.
+    private IndexInput mergeVectorData;
+    // Guarded by this.
+    private boolean closed;
 
     public KNN1040HalfFloatFlatVectorsReader(SegmentReadState state, FlatVectorsScorer scorer) throws IOException {
         this(state, scorer, DataAccessHint.RANDOM);
@@ -84,9 +97,13 @@ public class KNN1040HalfFloatFlatVectorsReader extends FlatVectorsReader {
     public KNN1040HalfFloatFlatVectorsReader(SegmentReadState state, FlatVectorsScorer scorer, DataAccessHint accessHint)
         throws IOException {
         super();
+        this.fields = new IntObjectHashMap<>();
         this.scorer = scorer;
         this.fieldInfos = state.fieldInfos;
-        this.dataContext = state.context.withHints(buildFileOpenHints(accessHint));
+        this.directory = state.directory;
+        this.vectorDataFileName = IndexFileNames.segmentFileName(state.segmentInfo.name, state.segmentSuffix, VECTOR_DATA_EXTENSION);
+        this.original = this;
+        IOContext dataContext = state.context.withHints(buildFileOpenHints(accessHint));
 
         boolean success = false;
         try {
@@ -98,6 +115,18 @@ public class KNN1040HalfFloatFlatVectorsReader extends FlatVectorsReader {
                 IOUtils.closeWhileHandlingException(this);
             }
         }
+    }
+
+    /** Reads the same fields as {@code reader}, through {@code vectorData}. */
+    private KNN1040HalfFloatFlatVectorsReader(KNN1040HalfFloatFlatVectorsReader reader, IndexInput vectorData) {
+        super();
+        this.fields = reader.fields;
+        this.scorer = reader.scorer;
+        this.fieldInfos = reader.fieldInfos;
+        this.directory = reader.directory;
+        this.vectorDataFileName = reader.vectorDataFileName;
+        this.original = reader.original;
+        this.vectorData = vectorData;
     }
 
     private static IndexInput openDataInput(
@@ -294,8 +323,40 @@ public class KNN1040HalfFloatFlatVectorsReader extends FlatVectorsReader {
 
     @Override
     public FlatVectorsReader getMergeInstance() throws IOException {
-        vectorData.updateIOContext(dataContext.withHints(DataAccessHint.SEQUENTIAL));
-        return this;
+        IndexInput data = original.mergeVectorData();
+        return data == vectorData ? this : new KNN1040HalfFloatFlatVectorsReader(this, data.clone());
+    }
+
+    /** Returns the input for merges, opening the data file again if this reader's input is not efficient for them. */
+    private synchronized IndexInput mergeVectorData() throws IOException {
+        assert original == this;
+        ensureOpen();
+        if (mergeVectorData == null) {
+            mergeVectorData = vectorDataFor(IOContext.merge().withHints(buildFileOpenHints(DataAccessHint.SEQUENTIAL)));
+        }
+        return mergeVectorData;
+    }
+
+    /**
+     * Returns an input efficient for {@code context}, opening the data file again if this reader's input is not. If the
+     * file is gone, returns this reader's input.
+     */
+    private IndexInput vectorDataFor(IOContext context) throws IOException {
+        if (vectorData.isEfficientFor(context)) {
+            return vectorData;
+        }
+        try {
+            return directory.openInput(vectorDataFileName, context);
+        } catch (@SuppressWarnings("unused") FileNotFoundException | NoSuchFileException e) {
+            // An open reader outlives its files, so it reads through the input it already holds.
+            return vectorData;
+        }
+    }
+
+    private void ensureOpen() {
+        if (closed) {
+            throw new AlreadyClosedException("this reader is closed");
+        }
     }
 
     @Override
@@ -315,13 +376,19 @@ public class KNN1040HalfFloatFlatVectorsReader extends FlatVectorsReader {
     }
 
     @Override
-    public void finishMerge() throws IOException {
-        vectorData.updateIOContext(dataContext);
-    }
-
-    @Override
     public void close() throws IOException {
-        IOUtils.close(vectorData);
+        // The two inputs can be the same object.
+        Set<IndexInput> toClose = new LinkedHashSet<>();
+        synchronized (this) {
+            if (closed) {
+                return;
+            }
+            closed = true;
+            toClose.add(vectorData);
+            toClose.add(mergeVectorData);
+            mergeVectorData = null;
+        }
+        IOUtils.close(toClose);
     }
 
     private record FieldEntry(VectorEncoding vectorEncoding, long vectorDataOffset, long vectorDataLength, int dimension, int size,

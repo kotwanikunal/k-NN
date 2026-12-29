@@ -9,6 +9,7 @@ import java.nio.charset.StandardCharsets;
 
 import com.google.common.collect.ImmutableSet;
 import lombok.SneakyThrows;
+import org.apache.lucene.codecs.KnnVectorsReader;
 import org.apache.lucene.codecs.hnsw.FlatVectorScorerUtil;
 import org.apache.lucene.codecs.hnsw.FlatVectorsReader;
 import org.apache.lucene.index.ByteVectorValues;
@@ -31,8 +32,10 @@ import org.opensearch.knn.index.codec.nativeindex.AbstractNativeEnginesKnnVector
 import org.opensearch.knn.index.codec.KNNCodecTestUtil;
 import org.opensearch.knn.index.engine.KNNEngine;
 import org.opensearch.knn.index.mapper.KNNVectorFieldMapper;
+import org.opensearch.knn.index.memory.NativeMemoryCacheManager;
 import org.opensearch.knn.memoryoptsearch.VectorSearcher;
 import org.opensearch.knn.memoryoptsearch.VectorSearcherFactory;
+import org.opensearch.knn.quantization.models.quantizationState.QuantizationStateCacheManager;
 
 import java.io.IOException;
 import java.lang.reflect.Field;
@@ -40,10 +43,14 @@ import java.util.Collections;
 import java.util.Set;
 
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.startsWith;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 import static org.opensearch.knn.common.KNNConstants.KNN_ENGINE;
 import static org.opensearch.knn.common.KNNConstants.QFRAMEWORK_CONFIG;
@@ -184,6 +191,51 @@ public class NativeEngines990KnnVectorsReaderTests extends KNNTestCase {
             // Check holders are set now
             assertTrue(getVectorSearcherHolders(reader_field_2).isSet());
             assertTrue(getVectorSearcherHolders(reader_field_3).isSet());
+        }
+    }
+
+    @SneakyThrows
+    public void testGetMergeInstance_thenReadsAndFinishesThroughFlatMergeInstance() {
+        final FlatVectorsReader flatVectorsReader = mock(FlatVectorsReader.class);
+        final FlatVectorsReader mergeFlatVectorsReader = mock(FlatVectorsReader.class);
+        final FloatVectorValues mockFloatValues = mock(FloatVectorValues.class);
+        when(flatVectorsReader.getMergeInstance()).thenReturn(mergeFlatVectorsReader);
+        when(mergeFlatVectorsReader.getFloatVectorValues("field1")).thenReturn(mockFloatValues);
+        final KnnVectorsReader mergeInstance = createReader(new FieldInfos(new FieldInfo[0]), Set.of(), flatVectorsReader)
+            .getMergeInstance();
+        assertSame(mockFloatValues, mergeInstance.getFloatVectorValues("field1"));
+        mergeInstance.checkIntegrity();
+        verify(mergeFlatVectorsReader).checkIntegrity();
+        mergeInstance.finishMerge();
+        verify(mergeFlatVectorsReader).finishMerge();
+    }
+
+    @SneakyThrows
+    public void testGetMergeInstance_whenClosed_thenOriginalStillReleasesCachesAndFlatReader() {
+        final FlatVectorsReader flatVectorsReader = mock(FlatVectorsReader.class);
+        final FlatVectorsReader mergeFlatVectorsReader = mock(FlatVectorsReader.class);
+        when(flatVectorsReader.getMergeInstance()).thenReturn(mergeFlatVectorsReader);
+        final NativeMemoryCacheManager cacheManager = mock(NativeMemoryCacheManager.class);
+        final QuantizationStateCacheManager quantizationStateCacheManager = mock(QuantizationStateCacheManager.class);
+        try (
+            MockedStatic<NativeMemoryCacheManager> caches = mockStatic(NativeMemoryCacheManager.class);
+            MockedStatic<QuantizationStateCacheManager> states = mockStatic(QuantizationStateCacheManager.class)
+        ) {
+            caches.when(NativeMemoryCacheManager::getInstance).thenReturn(cacheManager);
+            states.when(QuantizationStateCacheManager::getInstance).thenReturn(quantizationStateCacheManager);
+            final NativeEngines990KnnVectorsReader reader = createReader(
+                new FieldInfos(new FieldInfo[] { createFieldInfo("field1", KNNEngine.FAISS, 0) }),
+                Set.of("_0_165_field1.faiss"),
+                flatVectorsReader
+            );
+            reader.getMergeInstance().close();
+            verify(flatVectorsReader, never()).close();
+            verify(mergeFlatVectorsReader, never()).close();
+            verifyNoInteractions(cacheManager, quantizationStateCacheManager);
+            reader.close();
+            verify(flatVectorsReader).close();
+            verify(cacheManager).invalidate(startsWith("_0_165_field1.faiss"));
+            verify(quantizationStateCacheManager).evict(anyString());
         }
     }
 

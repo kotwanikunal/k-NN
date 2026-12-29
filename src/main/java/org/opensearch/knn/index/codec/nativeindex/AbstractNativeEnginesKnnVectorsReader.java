@@ -52,6 +52,7 @@ public abstract class AbstractNativeEnginesKnnVectorsReader extends KnnVectorsRe
     // the lock object will not be needed
     protected final Object vectorSearcherHolderLockObject;
     protected final FieldInfos fieldInfos;
+    private final boolean mergeInstance;
 
     protected AbstractNativeEnginesKnnVectorsReader(final SegmentReadState state, final FlatVectorsReader flatVectorsReader) {
         this.flatVectorsReader = flatVectorsReader;
@@ -60,6 +61,41 @@ public abstract class AbstractNativeEnginesKnnVectorsReader extends KnnVectorsRe
         this.vectorSearcherHolder = new VectorSearcherHolder();
         this.vectorSearcherHolderLockObject = new Object();
         this.fieldInfos = state.fieldInfos;
+        this.mergeInstance = false;
+    }
+
+    /**
+     * Creates a merge instance of {@code reader} that reads through {@code mergeFlatVectorsReader} and shares the rest
+     * of the original's state. Closing it closes nothing, since the original owns all of it.
+     *
+     * @param reader                 the original reader
+     * @param mergeFlatVectorsReader the merge instance of the original's flat vectors reader
+     */
+    protected AbstractNativeEnginesKnnVectorsReader(
+        final AbstractNativeEnginesKnnVectorsReader reader,
+        final FlatVectorsReader mergeFlatVectorsReader
+    ) {
+        this.flatVectorsReader = mergeFlatVectorsReader;
+        this.segmentReadState = reader.segmentReadState;
+        this.ioContext = reader.ioContext;
+        this.vectorSearcherHolder = reader.vectorSearcherHolder;
+        this.vectorSearcherHolderLockObject = reader.vectorSearcherHolderLockObject;
+        this.fieldInfos = reader.fieldInfos;
+        this.mergeInstance = true;
+    }
+
+    /**
+     * Returns whether this reader is a merge instance, which must not release what the original reader owns.
+     *
+     * @return true for a merge instance
+     */
+    protected boolean isMergeInstance() {
+        return mergeInstance;
+    }
+
+    @Override
+    public void finishMerge() throws IOException {
+        flatVectorsReader.finishMerge();
     }
 
     /**
@@ -89,6 +125,9 @@ public abstract class AbstractNativeEnginesKnnVectorsReader extends KnnVectorsRe
      */
     @Override
     public void close() throws IOException {
+        if (mergeInstance) {
+            return;
+        }
         final List<Closeable> closeables = new ArrayList<>();
         // Close reader.
         closeables.add(flatVectorsReader);

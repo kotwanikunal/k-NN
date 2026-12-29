@@ -6,9 +6,18 @@
 package org.opensearch.knn.index.store;
 
 import org.apache.lucene.codecs.Codec;
+import org.apache.lucene.codecs.KnnVectorsReader;
+import org.apache.lucene.codecs.hnsw.FlatFieldVectorsWriter;
+import org.apache.lucene.codecs.hnsw.FlatVectorScorerUtil;
+import org.apache.lucene.codecs.hnsw.FlatVectorsScorer;
+import org.apache.lucene.codecs.hnsw.FlatVectorsWriter;
+import org.apache.lucene.codecs.lucene99.Lucene99FlatVectorsFormat;
+import org.apache.lucene.codecs.lucene99.Lucene99FlatVectorsReader;
+import org.apache.lucene.index.FieldInfo;
 import org.apache.lucene.index.FieldInfos;
 import org.apache.lucene.index.SegmentInfo;
 import org.apache.lucene.index.SegmentReadState;
+import org.apache.lucene.index.SegmentWriteState;
 import org.apache.lucene.misc.store.DirectIODirectory;
 import org.apache.lucene.store.ByteBuffersDirectory;
 import org.apache.lucene.store.DataAccessHint;
@@ -16,12 +25,15 @@ import org.apache.lucene.store.Directory;
 import org.apache.lucene.store.FilterDirectory;
 import org.apache.lucene.store.IOContext;
 import org.apache.lucene.store.IndexInput;
+import org.apache.lucene.util.InfoStream;
 import org.apache.lucene.util.Version;
 import org.opensearch.index.IndexSettings;
 import org.opensearch.knn.KNNTestCase;
 import org.opensearch.knn.common.ShardPathUtil;
 import org.opensearch.knn.index.codec.KNN1040Codec.Faiss1040ScalarQuantizedKnnVectorsFormat;
 import org.opensearch.knn.index.codec.KNN990Codec.NativeEngines990KnnVectorsFormat;
+import org.opensearch.knn.index.codec.KNN990Codec.NativeEngines990KnnVectorsReader;
+import org.opensearch.knn.index.codec.KNNCodecTestUtil;
 import org.opensearch.knn.index.store.DirectIOTestUtils.CryptoShapedFsDirectory;
 import org.opensearch.knn.index.store.DirectIOTestUtils.GhostNameFsDirectory;
 import org.opensearch.knn.index.store.DirectIOTestUtils.PassThroughDirectory;
@@ -73,6 +85,23 @@ public class KNNDirectIODirectoryTests extends KNNTestCase {
                 assertTrue("a slice taken while the index is on reads with O_DIRECT", slice instanceof DirectIOVectorIndexInput);
                 assertEquals("one channel per initialized file", 1, channels.channels().size());
                 assertTrue("the content check read the file through that channel", channels.reads() > 0);
+            }
+        }
+    }
+
+    public void testAMergeInstanceReadsTheVectorDataThroughASecondOpen() throws IOException {
+        DirectIOTestUtils.assumeDirectIOSupported();
+        try (Directory in = DirectIOTestUtils.fsDirectory(shardPath)) {
+            final TestChannels channels = new TestChannels();
+            final SegmentReadState state = writeFlatVectors(in, DirectIOTestUtils.directory(in, on::get, channels));
+            final FlatVectorsScorer scorer = FlatVectorScorerUtil.getLucene99FlatVectorsScorer();
+            try (KnnVectorsReader reader = new NativeEngines990KnnVectorsReader(state, new Lucene99FlatVectorsReader(state, scorer))) {
+                final float[] expected = reader.getFloatVectorValues("field").vectorValue(0).clone();
+                final int searchChannels = channels.channels().size();
+                final KnnVectorsReader mergeInstance = reader.getMergeInstance();
+                assertArrayEquals(expected, mergeInstance.getFloatVectorValues("field").vectorValue(0), 0f);
+                assertEquals("the merge opened the file again", searchChannels + 1, channels.channels().size());
+                mergeInstance.finishMerge();
             }
         }
     }
@@ -339,15 +368,15 @@ public class KNNDirectIODirectoryTests extends KNNTestCase {
         for (final int blockSize : new int[] { 512, 4096 }) {
             assertEquals("a random reader takes two blocks", 2 * blockSize, KNNDirectIODirectory.bufferSizeFor(false, blockSize));
             assertEquals(
-                "a sequential reader takes Lucene's merge buffer",
+                "a sequential reader takes the sequential buffer size",
                 KNNDirectIODirectory.SEQUENTIAL_BUFFER_BYTES,
                 KNNDirectIODirectory.bufferSizeFor(true, blockSize)
             );
             assertEquals(0, KNNDirectIODirectory.bufferSizeFor(true, blockSize) % blockSize);
             assertEquals(0, KNNDirectIODirectory.bufferSizeFor(false, blockSize) % blockSize);
         }
-        // A block larger than the merge buffer still gets whole blocks.
-        final int hugeBlock = 1 << 19;
+        // A block larger than the sequential buffer size still gets whole blocks.
+        final int hugeBlock = 1 << 21;
         assertEquals(hugeBlock, KNNDirectIODirectory.bufferSizeFor(true, hugeBlock));
         assertEquals(2 * hugeBlock, KNNDirectIODirectory.bufferSizeFor(false, hugeBlock));
         assertTrue(KNNDirectIODirectory.isSequential(IOContext.DEFAULT.withHints(DataAccessHint.SEQUENTIAL)));
@@ -376,6 +405,32 @@ public class KNNDirectIODirectoryTests extends KNNTestCase {
         final byte[] bytes = new byte[(int) clone.length()];
         clone.readBytes(bytes, 0, bytes.length);
         return bytes;
+    }
+
+    // Writes one document, whose vector alone is over the test floor, to the file name the faiss format uses.
+    @SuppressWarnings("unchecked")
+    private static SegmentReadState writeFlatVectors(final Directory in, final Directory readFrom) throws IOException {
+        final FieldInfo field = KNNCodecTestUtil.FieldInfoBuilder.builder("field").vectorDimension(512).build();
+        final FieldInfos fieldInfos = new FieldInfos(new FieldInfo[] { field });
+        final SegmentInfo segmentInfo = segmentInfo(in);
+        final String suffix = new NativeEngines990KnnVectorsFormat().getName() + "_0";
+        final SegmentWriteState writeState = new SegmentWriteState(
+            new SegmentWriteState(InfoStream.NO_OUTPUT, in, segmentInfo, fieldInfos, null, IOContext.DEFAULT),
+            suffix
+        );
+        try (
+            FlatVectorsWriter writer = new Lucene99FlatVectorsFormat(FlatVectorScorerUtil.getLucene99FlatVectorsScorer()).fieldsWriter(
+                writeState
+            )
+        ) {
+            final float[] vector = new float[512];
+            Arrays.fill(vector, 0.5f);
+            ((FlatFieldVectorsWriter<float[]>) writer.addField(field)).addValue(0, vector);
+            writer.flush(1, null);
+            writer.finish();
+        }
+        assertTrue(Arrays.asList(in.listAll()).contains(VEC_NAME));
+        return new SegmentReadState(readFrom, segmentInfo, fieldInfos, IOContext.DEFAULT, suffix);
     }
 
     private static SegmentInfo segmentInfo(final Directory dir) {

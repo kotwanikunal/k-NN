@@ -43,8 +43,8 @@ public final class KNNDirectIODirectory extends FilterDirectory {
 
     // Lucene's DirectIODirectory.DEFAULT_MIN_BYTES_DIRECT
     static final long MIN_FILE_SIZE_BYTES = 10L * 1024 * 1024;
-    // Lucene's DirectIODirectory.DEFAULT_MERGE_BUFFER_SIZE
-    static final int SEQUENTIAL_BUFFER_BYTES = 256 * 1024;
+    // A sequential read large enough for the kernel to split into several device requests; Lucene's is 256 KiB.
+    static final int SEQUENTIAL_BUFFER_BYTES = 1024 * 1024;
 
     private final long minFileSize;
     private final BooleanSupplier directIOEnabled;
@@ -137,7 +137,7 @@ public final class KNNDirectIODirectory extends FilterDirectory {
     }
 
     // Two blocks for a random reader, which hold any vector up to one block even when it straddles a boundary, and
-    // Lucene's merge buffer for a sequential one.
+    // the sequential buffer size for a sequential one.
     static int bufferSizeFor(final boolean sequential, final int blockSize) {
         final int target = sequential ? SEQUENTIAL_BUFFER_BYTES : 2 * blockSize;
         return DirectIOFile.roundUpToBlock(target, blockSize);

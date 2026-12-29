@@ -140,6 +140,22 @@ public class Faiss1040ScalarQuantizedFlatVectorsReaderTests extends KNNTestCase 
     }
 
     @SneakyThrows
+    public void testGetMergeInstance_thenReadsAndFinishesThroughDelegateMergeInstance() {
+        FlatVectorsReader delegate = mock(FlatVectorsReader.class);
+        FlatVectorsReader mergeDelegate = mock(FlatVectorsReader.class);
+        ByteVectorValues expectedValues = mock(ByteVectorValues.class);
+        when(delegate.getMergeInstance()).thenReturn(mergeDelegate);
+        when(mergeDelegate.getByteVectorValues("field")).thenReturn(expectedValues);
+
+        FlatVectorsReader mergeInstance = new Faiss1040ScalarQuantizedFlatVectorsReader(delegate).getMergeInstance();
+        assertSame(expectedValues, mergeInstance.getByteVectorValues("field"));
+        mergeInstance.checkIntegrity();
+        verify(mergeDelegate).checkIntegrity();
+        mergeInstance.finishMerge();
+        verify(mergeDelegate).finishMerge();
+    }
+
+    @SneakyThrows
     public void testRamBytesUsed_thenDelegatesToReader() {
         FlatVectorsReader delegate = mock(FlatVectorsReader.class);
         when(delegate.ramBytesUsed()).thenReturn(12345L);

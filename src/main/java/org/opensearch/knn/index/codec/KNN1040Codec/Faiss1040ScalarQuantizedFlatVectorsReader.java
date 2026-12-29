@@ -46,6 +46,16 @@ public class Faiss1040ScalarQuantizedFlatVectorsReader extends FlatVectorsReader
     }
 
     @Override
+    public FlatVectorsReader getMergeInstance() throws IOException {
+        return new Faiss1040ScalarQuantizedFlatVectorsReader(delegateFlatVectorsReader.getMergeInstance());
+    }
+
+    @Override
+    public void finishMerge() throws IOException {
+        delegateFlatVectorsReader.finishMerge();
+    }
+
+    @Override
     public RandomVectorScorer getRandomVectorScorer(String field, float[] target) throws IOException {
         return delegateFlatVectorsReader.getRandomVectorScorer(field, target);
     }

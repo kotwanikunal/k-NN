@@ -31,6 +31,9 @@ import org.apache.lucene.search.ScoreDoc;
 import org.apache.lucene.search.TopKnnCollector;
 import org.apache.lucene.store.ByteBuffersDirectory;
 import org.apache.lucene.store.Directory;
+import org.apache.lucene.store.FilterDirectory;
+import org.apache.lucene.store.FilterIndexInput;
+import org.apache.lucene.store.IndexInput;
 import org.apache.lucene.util.VectorUtil;
 import org.apache.lucene.store.IOContext;
 import org.apache.lucene.store.IndexOutput;
@@ -45,8 +48,11 @@ import org.opensearch.knn.index.codec.scorer.PrefetchableFlatVectorScorer;
 import org.opensearch.knn.index.codec.util.KNNVectorAsCollectionOfHalfFloatsSerializer;
 import org.opensearch.knn.memoryoptsearch.faiss.MMapFloatVectorValues;
 
+import java.io.IOException;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 
 public class KNN1040HalfFloatFlatVectorsReaderTests extends KNNTestCase {
@@ -247,6 +253,28 @@ public class KNN1040HalfFloatFlatVectorsReaderTests extends KNNTestCase {
                 mergeInstance.finishMerge();
                 assertEquals(1, reader.getFloatVectorValues(FIELD_NAME).size());
             }
+        }
+    }
+
+    @SneakyThrows
+    public void testGetMergeInstance_whenInputIsNotEfficientForMerges_thenReadsThroughDataFileOpenedAgain() {
+        try (RecordingDirectory dir = new RecordingDirectory(new ByteBuffersDirectory())) {
+            float[][] vectors = { { 1.5f, -2.5f, 3.25f, 0.0f }, { -1.0f, 2.0f, -3.0f, 4.0f } };
+            SegmentReadState readState = writeRawSegment(dir, vectors, VectorSimilarityFunction.EUCLIDEAN);
+
+            try (FlatVectorsReader reader = newReader(readState)) {
+                FlatVectorsReader mergeInstance = reader.getMergeInstance();
+                assertNotSame(reader, mergeInstance);
+                FloatVectorValues mergeValues = mergeInstance.getFloatVectorValues(FIELD_NAME);
+                assertEquals(vectors.length, mergeValues.size());
+                for (int i = 0; i < vectors.length; i++) {
+                    assertArrayEquals(vectors[i], mergeValues.vectorValue(i), 0.0f);
+                }
+                mergeInstance.finishMerge();
+            }
+            assertEquals(List.of(IOContext.Context.DEFAULT, IOContext.Context.MERGE), dir.vectorDataContexts);
+            assertEquals(2, dir.vectorDataInputs.size());
+            assertTrue(dir.vectorDataInputs.stream().allMatch(input -> input.closed));
         }
     }
 
@@ -674,6 +702,61 @@ public class KNN1040HalfFloatFlatVectorsReaderTests extends KNNTestCase {
             Overrides build() {
                 return new Overrides(metaDimension, metaEncodingOrdinal, metaVectorDataLength, metaFieldNumber, docIds, maxDoc);
             }
+        }
+    }
+
+    /**
+     * Records the contexts the {@code .vec} file is opened with and the inputs it hands out for it. Those inputs are
+     * not efficient for a merge context.
+     */
+    private static final class RecordingDirectory extends FilterDirectory {
+        private static final String VECTOR_DATA_FILE_NAME = IndexFileNames.segmentFileName(
+            "_0",
+            "",
+            KNN1040HalfFloatFlatVectorsFormat.VECTOR_DATA_EXTENSION
+        );
+
+        private final List<IOContext.Context> vectorDataContexts = new ArrayList<>();
+        private final List<RecordingIndexInput> vectorDataInputs = new ArrayList<>();
+
+        private RecordingDirectory(Directory in) {
+            super(in);
+        }
+
+        @Override
+        public IndexInput openInput(String name, IOContext context) throws IOException {
+            IndexInput input = super.openInput(name, context);
+            if (name.equals(VECTOR_DATA_FILE_NAME) == false) {
+                return input;
+            }
+            vectorDataContexts.add(context.context());
+            RecordingIndexInput recording = new RecordingIndexInput(input);
+            vectorDataInputs.add(recording);
+            return recording;
+        }
+    }
+
+    private static final class RecordingIndexInput extends FilterIndexInput {
+        private boolean closed;
+
+        private RecordingIndexInput(IndexInput in) {
+            super("RecordingIndexInput(" + in + ")", in);
+        }
+
+        @Override
+        public boolean isEfficientFor(IOContext context) {
+            return context.context() != IOContext.Context.MERGE && in.isEfficientFor(context);
+        }
+
+        @Override
+        public RecordingIndexInput clone() {
+            return new RecordingIndexInput(in.clone());
+        }
+
+        @Override
+        public void close() throws IOException {
+            closed = true;
+            super.close();
         }
     }
 
